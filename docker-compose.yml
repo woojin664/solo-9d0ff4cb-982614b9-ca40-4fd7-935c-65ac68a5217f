@@ -1,0 +1,25 @@
+services:
+  rehearsal:
+    build: .
+    image: statefulset-rehearsal:latest
+    container_name: statefulset-drill
+    ports:
+      - "8080:8080"
+    environment:
+      STATEFULSET: payments
+      REPLICAS: "3"
+      STABLE_IMAGE: registry.example.com/payments-api:1.4.2
+      VOLUME_ROOT: /data/volumes
+      PORT: "8080"
+    volumes:
+      - volumes:/data/volumes
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  volumes:
