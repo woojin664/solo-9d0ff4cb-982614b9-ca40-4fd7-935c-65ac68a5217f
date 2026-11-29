@@ -93,6 +93,45 @@ def create_app(config: dict | None = None) -> Flask:
             )
         )
 
+    @app.post("/api/scale/down")
+    def api_scale_down():
+        body = request.get_json(silent=True) or request.form
+        return run(
+            lambda: controller.scale_down(
+                expected_replicas=_int(body.get("replicas"))
+            )
+        )
+
+    @app.post("/api/scale/up")
+    def api_scale_up():
+        body = request.get_json(silent=True) or request.form
+        return run(
+            lambda: controller.scale_up(
+                expected_replicas=_int(body.get("replicas"))
+            )
+        )
+
+    @app.post("/api/retained/<int:ordinal>/purge")
+    def api_purge(ordinal: int):
+        body = request.get_json(silent=True) or request.form
+        return run(
+            lambda: controller.confirm_purge(
+                ordinal,
+                round_id=_int(body.get("round")),
+                claim=(body.get("claim") or "").strip() or None,
+            )
+        )
+
+    @app.post("/api/purges/<int:purge_id>/retry")
+    def api_retry_purge(purge_id: int):
+        body = request.get_json(silent=True) or request.form
+        return run(
+            lambda: controller.retry_purge(
+                purge_id,
+                expected_claim=(body.get("claim") or "").strip() or None,
+            )
+        )
+
     @app.post("/api/reset")
     def api_reset():
         def reset():

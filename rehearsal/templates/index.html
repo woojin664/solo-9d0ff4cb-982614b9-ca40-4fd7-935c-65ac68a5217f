@@ -17,6 +17,10 @@
         有序就绪 · 每实例独占 PVC ·
         倒序替换 {{ state.large_to_small | join(' → ') }}
       </p>
+      <p class="sub replica-line">
+        生效副本 <strong id="replica-count">{{ state.replicas }}</strong> / {{ state.max_replicas }}
+        <span class="muted">· 缩容卸下高序号，卷留存待扩回</span>
+      </p>
     </div>
     <div class="top-actions">
       <span class="pill {{ 'ok' if state.invariants.ok else 'bad' }}">
@@ -62,6 +66,23 @@
         <button class="btn danger" data-action="rollback" id="rollback-btn"
                 {% if not state.baseline_image %}disabled{% endif %}>撤回本轮升级</button>
         <p class="hint tiny" id="rollback-note"></p>
+
+        <h2 class="sep">缩容 / 扩回</h2>
+        <p class="hint">
+          没有进行中的升级或回滚时可操作。缩容会卸下最高序号的 Pod 并保留其卷；
+          扩回时优先领回留存卷，用原数据启动。
+        </p>
+        <div class="actions-row">
+          <button class="btn" data-action="scale-down" id="scale-down-btn"
+                  {% if state.replicas <= 1 or (state.rollout and state.rollout.phase in ('in_progress','paused')) %}disabled{% endif %}>
+            缩容 {{ state.replicas }} → {{ state.replicas - 1 if state.replicas > 1 else 1 }}
+          </button>
+          <button class="btn" data-action="scale-up" id="scale-up-btn"
+                  {% if state.replicas >= state.max_replicas or (state.rollout and state.rollout.phase in ('in_progress','paused')) %}disabled{% endif %}>
+            扩回 {{ state.replicas }} → {{ state.replicas + 1 if state.replicas < state.max_replicas else state.max_replicas }}
+          </button>
+        </div>
+        <p class="hint tiny" id="scale-note"></p>
       </section>
 
       <section class="card rollout">
@@ -89,6 +110,7 @@
               <th>卷（PVC）</th>
               <th>卷绑定实例</th>
               <th>卷中样例数据</th>
+              <th>留存 / 清退</th>
               <th>上报</th>
             </tr>
           </thead>
@@ -133,6 +155,31 @@
                 </details>
               </td>
               <td>
+                {% if row.retained %}
+                  <div><span class="pill warn tiny-pill">留存</span></div>
+                  <div class="tiny muted">第 {{ row.retained.round }} 轮缩容</div>
+                  <div class="tiny muted">原 {{ row.retained.retired_image }}</div>
+                  <div class="actions-row">
+                    <button class="btn small danger" data-action="purge"
+                            data-ordinal="{{ row.ordinal }}"
+                            data-round="{{ row.retained.round }}"
+                            data-claim="{{ row.retained.claim }}">清退此卷</button>
+                  </div>
+                {% elif row.purge and row.purge.status in ('accepted', 'failed') %}
+                  <div class="tiny">清退 #{{ row.purge.id }} {{ '待删' if row.purge.status == 'accepted' else '删除失败' }}</div>
+                  <div class="tiny muted">{{ row.purge.last_error or '已受理，等待删除' }}</div>
+                  <div class="actions-row">
+                    <button class="btn small" data-action="retry-purge"
+                            data-purge="{{ row.purge.id }}"
+                            data-claim="{{ row.purge.claim }}">重试删除</button>
+                  </div>
+                {% elif row.purge %}
+                  <div class="tiny">清退 #{{ row.purge.id }} {{ row.purge.status }}</div>
+                {% else %}
+                  <span class="muted tiny">—</span>
+                {% endif %}
+              </td>
+              <td>
                 {% if row.pod and row.pod.can_report_ready %}
                   <button class="btn small" data-action="ready"
                           data-ordinal="{{ row.ordinal }}" data-uid="{{ row.pod.uid }}"
@@ -145,6 +192,73 @@
               </td>
             </tr>
             {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>留存卷与清退</h2>
+        <span class="hint tiny">清退只删除留存卷；已受理但删盘失败可重试</span>
+      </div>
+      <div class="table-wrap">
+        <table class="pods">
+          <thead>
+            <tr>
+              <th>序号</th>
+              <th>卷</th>
+              <th>轮次</th>
+              <th>状态</th>
+              <th>说明</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="purge-rows">
+            {% for claim in state.retained %}
+            <tr>
+              <td class="ordinal">{{ claim.ordinal }}</td>
+              <td><code>{{ claim.claim }}</code></td>
+              <td>第 {{ claim.round }} 轮</td>
+              <td><span class="pill warn tiny-pill">留存</span></td>
+              <td class="tiny muted">缩容卸下 · 原镜像 {{ claim.retired_image }}</td>
+              <td>
+                <button class="btn small danger" data-action="purge"
+                        data-ordinal="{{ claim.ordinal }}"
+                        data-round="{{ claim.round }}"
+                        data-claim="{{ claim.claim }}">清退此卷</button>
+              </td>
+            </tr>
+            {% endfor %}
+            {% for purge in state.purges %}
+            <tr>
+              <td class="ordinal">{{ purge.ordinal }}</td>
+              <td><code>{{ purge.claim }}</code></td>
+              <td>第 {{ purge.round }} 轮</td>
+              <td>
+                {% set status_label = {'accepted': '已受理', 'deleted': '已删除', 'failed': '删除失败', 'invalidated': '已失效'} %}
+                <span class="pill {{ 'ok' if purge.status == 'deleted' else 'bad' if purge.status == 'failed' else 'warn' }} tiny-pill">
+                  {{ status_label.get(purge.status, purge.status) }}
+                </span>
+              </td>
+              <td class="tiny muted">
+                清退 #{{ purge.id }} · 尝试 {{ purge.attempts }} 次
+                {% if purge.last_error %}<div>{{ purge.last_error }}</div>{% endif %}
+              </td>
+              <td>
+                {% if purge.status in ('accepted', 'failed') %}
+                  <button class="btn small" data-action="retry-purge"
+                          data-purge="{{ purge.id }}"
+                          data-claim="{{ purge.claim }}">重试删除</button>
+                {% else %}
+                  <span class="muted tiny">—</span>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+            {% if not state.retained and not state.purges %}
+            <tr><td colspan="6" class="muted small">暂无留存卷或清退记录</td></tr>
+            {% endif %}
           </tbody>
         </table>
       </div>

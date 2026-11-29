@@ -15,21 +15,41 @@ The model mirrors the important semantics of a StatefulSet with
 * Readiness reports are bound to a pod UID.  A report from a pod that has been
   replaced (or from a stale rollout command) is rejected and never advances
   the current rollout.
+* With no rollout in flight the operator may scale down (3→2) and back up
+  (2→3).  Scaling down retires the highest ordinal and archives its claim;
+  the retained claim is restored when that ordinal comes back.  A retained
+  claim can also be purged after an explicit confirmation that is bound to
+  the scale-down round, so a confirmation from an older round can never
+  delete the current round's claim.
+* A purge is *accepted* before the files are deleted.  If deletion fails the
+  purge stays retryable, and a later scale-up mounts a brand-new claim
+  (``-vN`` incarnation) without waiting for the old files to disappear.
+* The effective replica count, retained claims and purge records are written
+  to disk, so a container restart keeps the scaled state and lets an accepted
+  purge be retried.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import secrets
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .store import VolumeStore
 
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/:@]{0,199}$")
 
 ACTIVE_PHASES = {"in_progress", "paused"}
+
+PURGE_ACCEPTED = "accepted"
+PURGE_DELETED = "deleted"
+PURGE_FAILED = "failed"
+PURGE_INVALIDATED = "invalidated"
 
 
 class RehearsalError(Exception):
@@ -96,6 +116,66 @@ class RetiredPod:
             "was_ready": self.was_ready,
             "terminated_at": self.terminated_at,
             "reason": self.reason,
+        }
+
+
+@dataclass
+class RetainedClaim:
+    """A claim kept alive after its ordinal was scaled down.
+
+    ``scale_round`` and ``claim`` together are the idempotency key: a purge
+    confirmation must name both, so a confirmation issued for an earlier
+    scale-down round (or for a different incarnation of the claim) cannot
+    delete this round's data.
+    """
+
+    claim: str
+    ordinal: int
+    round_id: int
+    incarnation: int
+    retired_uid: str
+    retired_image: str
+    retained_at: str
+
+    def to_dict(self) -> dict:
+        return {
+            "claim": self.claim,
+            "ordinal": self.ordinal,
+            "round": self.round_id,
+            "incarnation": self.incarnation,
+            "retired_uid": self.retired_uid,
+            "retired_image": self.retired_image,
+            "retained_at": self.retained_at,
+        }
+
+
+@dataclass
+class PurgeRequest:
+    id: int
+    ordinal: int
+    claim: str
+    round_id: int
+    requested_at: str
+    status: str = PURGE_ACCEPTED  # accepted | deleted | failed | invalidated
+    attempts: int = 0
+    last_error: str | None = None
+    updated_at: str | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.status in {PURGE_ACCEPTED, PURGE_FAILED}
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "ordinal": self.ordinal,
+            "claim": self.claim,
+            "round": self.round_id,
+            "requested_at": self.requested_at,
+            "status": self.status,
+            "attempts": self.attempts,
+            "last_error": self.last_error,
+            "updated_at": self.updated_at,
         }
 
 
@@ -168,9 +248,18 @@ class RehearsalController:
         self.history: list[dict] = []
         self.events: list[dict] = []
         self.started_at = _now()
-        # Preserve volume contents across container restarts; only seed keys
-        # that are absent so the per-ordinal sample data survives a restart.
-        self.reset(wipe_volumes=False, log=False)
+        self.cluster_path = Path(volume_root) / f"{statefulset}-cluster-state.json"
+        self.desired_replicas = replicas
+        self.retained: dict[int, RetainedClaim] = {}
+        self.purges: list[PurgeRequest] = []
+        self.claim_seq: dict[int, int] = {}
+        self.purge_seq = 0
+        self.scale_seq = 0
+        # The effective replica count, retained claims and purge records are
+        # durable; volume contents must also survive a restart.  A scaled
+        # cluster is reloaded as scaled instead of being forced back to N.
+        self._load_cluster_state()
+        self._restore_pods(log=False)
 
     # ------------------------------------------------------------------ setup
 
@@ -188,11 +277,181 @@ class RehearsalController:
         }
 
     def _seed_volumes(self) -> None:
-        for ordinal in range(self.replicas):
+        for ordinal in range(self.desired_replicas):
+            volume = self.store.get(ordinal)
+            if volume.retained or volume.data.get("fresh"):
+                # A retained claim keeps its own data, and a claim that was
+                # reissued after a purge must stay empty; don't dress it up
+                # with the sample fixture.
+                continue
             self.store.seed(ordinal, self._sample_data(ordinal))
 
     def _new_uid(self, ordinal: int) -> str:
         return f"{self.statefulset}-{ordinal}-{secrets.token_hex(4)}"
+
+    # ------------------------------------------------------- durable metadata
+
+    def _load_cluster_state(self) -> None:
+        try:
+            raw = json.loads(self.cluster_path.read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        desired = raw.get("desired_replicas")
+        if isinstance(desired, int) and 1 <= desired <= self.replicas:
+            self.desired_replicas = desired
+        for item in raw.get("retained") or []:
+            try:
+                claim = RetainedClaim(
+                    claim=str(item["claim"]),
+                    ordinal=int(item["ordinal"]),
+                    round_id=int(item["round"]),
+                    incarnation=int(item.get("incarnation", 1)),
+                    retired_uid=str(item.get("retired_uid", "")),
+                    retired_image=str(item.get("retired_image", "")),
+                    retained_at=str(item.get("retained_at", "")),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            self.retained[claim.ordinal] = claim
+        for item in raw.get("purges") or []:
+            try:
+                purge = PurgeRequest(
+                    id=int(item["id"]),
+                    ordinal=int(item["ordinal"]),
+                    claim=str(item["claim"]),
+                    round_id=int(item["round"]),
+                    requested_at=str(item.get("requested_at", "")),
+                    status=str(item.get("status", PURGE_ACCEPTED)),
+                    attempts=int(item.get("attempts", 0)),
+                    last_error=item.get("last_error"),
+                    updated_at=item.get("updated_at"),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            self.purges.append(purge)
+            self.purge_seq = max(self.purge_seq, purge.id)
+        for key in ("purge_seq", "scale_seq"):
+            value = raw.get(key)
+            if isinstance(value, int):
+                setattr(self, key, max(getattr(self, key), value))
+        for key, value in (raw.get("claim_seq") or {}).items():
+            try:
+                self.claim_seq[int(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+
+    def _note_incarnation(self, ordinal: int, incarnation: int) -> None:
+        self.claim_seq[ordinal] = max(self.claim_seq.get(ordinal, 0), incarnation)
+
+    def _fresh_incarnation(self, ordinal: int) -> int:
+        """Never reuse a claim name, even after its files were purged."""
+        incarnation = max(
+            self.claim_seq.get(ordinal, 0),
+            self.store.next_incarnation(ordinal),
+        ) + 1
+        self._note_incarnation(ordinal, incarnation)
+        return incarnation
+
+    def _save_cluster_state(self) -> None:
+        payload = {
+            "desired_replicas": self.desired_replicas,
+            "retained": [c.to_dict() for c in self.retained.values()],
+            "purges": [p.to_dict() for p in self.purges[-24:]],
+            "purge_seq": self.purge_seq,
+            "scale_seq": self.scale_seq,
+            "claim_seq": {str(k): v for k, v in sorted(self.claim_seq.items())},
+        }
+        self.cluster_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.cluster_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, self.cluster_path)
+
+    def _restore_pods(self, *, log: bool = True) -> None:
+        self.pods = {}
+        self.retired = []
+        self.rollout = None
+        self.history = []
+        self.baseline_image = None
+        self.revision_seq = 0
+        self.events = []
+        self._seed_volumes()
+        for ordinal in range(self.desired_replicas):
+            retained = self.retained.pop(ordinal, None)
+            current = self.store.get(ordinal)
+            purge = self._purge_for(ordinal, claim=current.claim)
+            image = retained.retired_image if retained is not None else self.stable_image
+            if purge is not None and purge.claim == current.claim:
+                # An accepted purge owns the claim the ordinal would mount;
+                # never mount files that are (or will be) deleted.
+                self.store.reincarnate(
+                    ordinal, incarnation=self._fresh_incarnation(ordinal)
+                )
+            elif retained is not None and retained.claim == current.claim:
+                # The ordinal is inside the replica range again and its
+                # retained claim is still present: boot on the original data.
+                self.store.restore(ordinal)
+            elif retained is not None:
+                self.store.reincarnate(
+                    ordinal, incarnation=self._fresh_incarnation(ordinal)
+                )
+            # Otherwise the live claim on disk is already the current one; the
+            # pod simply attaches it.  Restarting must not mint a new claim.
+            if not IMAGE_RE.match(image or ""):
+                image = self.stable_image
+            self.pods[ordinal] = self._make_pod(
+                ordinal, image, "restored", ready=True, persist=False
+            )
+        # A purged ordinal that is back in range now has a fresh claim; the
+        # retained entry for it must not linger and be "restored" later.
+        for ordinal in list(self.retained):
+            if ordinal < self.desired_replicas:
+                self.retained.pop(ordinal, None)
+        self._reconcile_purges()
+        self._save_cluster_state()
+        if log:
+            self._log(
+                f"演练环境已恢复：{self.desired_replicas} 个基线 Pod 就绪，"
+                f"留存卷 {len(self.retained)} 个，待清退 {len(self._active_purges())} 个"
+            )
+        self._assert_volume_ownership()
+
+    def _reconcile_purges(self) -> None:
+        """Finish purges whose files are already gone (e.g. crash after delete)."""
+        for purge in self.purges:
+            if not purge.active or purge.ordinal < self.desired_replicas:
+                continue
+            if not self.store.retained_file(purge.claim) and (
+                purge.ordinal not in self.retained
+            ):
+                purge.status = PURGE_DELETED
+                purge.updated_at = purge.updated_at or _now()
+
+    def _invalidate_purge(self, purge: PurgeRequest, *, reason: str) -> None:
+        if purge.status == PURGE_INVALIDATED:
+            return
+        purge.status = PURGE_INVALIDATED
+        purge.updated_at = _now()
+        purge.last_error = reason
+        self._log(
+            f"清退 #{purge.id}（{purge.claim}）已失效：{reason}",
+            level="warn",
+            ordinal=purge.ordinal,
+        )
+
+    def _active_purges(self) -> list[PurgeRequest]:
+        return [p for p in self.purges if p.active]
+
+    def _purge_for(self, ordinal: int, *, claim: str | None = None) -> PurgeRequest | None:
+        matches = [
+            p
+            for p in self.purges
+            if p.ordinal == ordinal
+            and p.active
+            and (claim is None or p.claim == claim)
+        ]
+        return matches[-1] if matches else None
 
     def _new_revision(self, image: str) -> str:
         self.revision_seq += 1
@@ -217,22 +476,28 @@ class RehearsalController:
         with self._lock:
             if wipe_volumes:
                 self.store.reset()
-            self._seed_volumes()
-            self.pods = {}
-            self.retired = []
-            self.rollout = None
-            self.history = []
-            self.baseline_image = None
-            self.revision_seq = 0
-            self.events = []
-            for ordinal in range(self.replicas):
-                pod = self._make_pod(ordinal, self.stable_image, "baseline", ready=True)
-                self.pods[ordinal] = pod
+            self.desired_replicas = self.replicas
+            self.retained = {}
+            self.purges = []
+            self.purge_seq = 0
+            self.scale_seq = 0
+            self._restore_pods(log=False)
+            self._save_cluster_state()
             if log:
-                self._log("演练环境已重置：三个有序 Pod 均以基线镜像就绪")
+                self._log(
+                    f"演练环境已重置：{self.desired_replicas} 个有序 Pod 均以基线镜像就绪"
+                )
             self._assert_volume_ownership()
 
-    def _make_pod(self, ordinal: int, image: str, revision: str, *, ready: bool = False) -> Pod:
+    def _make_pod(
+        self,
+        ordinal: int,
+        image: str,
+        revision: str,
+        *,
+        ready: bool = False,
+        persist: bool = True,
+    ) -> Pod:
         pod = Pod(
             uid=self._new_uid(ordinal),
             name=f"{self.statefulset}-{ordinal}",
@@ -244,12 +509,15 @@ class RehearsalController:
             ready_at=_now() if ready else None,
         )
         volume = self.store.attach(ordinal, pod.uid)
+        self._note_incarnation(ordinal, volume.incarnation)
         self.store.write(
             ordinal,
             last_writer=pod.uid,
             last_image=image,
             last_mount_at=pod.created_at,
         )
+        if persist:
+            self._save_cluster_state()
         self._log(
             f"实例 {pod.name} 已创建（{image}），挂载卷 {volume.claim}",
             ordinal=ordinal,
@@ -268,9 +536,15 @@ class RehearsalController:
                 raise RehearsalError("目标镜像格式不合法", 400)
             if self.rollout and self.rollout.active:
                 raise RehearsalError("已有进行中的升级或回滚，请先继续或回滚", 409)
-            missing = [o for o in range(self.replicas) if o not in self.pods]
+            missing = [o for o in range(self.desired_replicas) if o not in self.pods]
             if missing:
                 raise RehearsalError(f"实例 {sorted(missing)} 缺失，无法开始升级", 409)
+            if self.desired_replicas != self.replicas:
+                raise RehearsalError(
+                    f"当前已缩容到 {self.desired_replicas} 个副本，"
+                    "请先扩回再发起升级",
+                    409,
+                )
             not_ready = [o for o, p in sorted(self.pods.items()) if not p.ready]
             if not_ready:
                 raise RehearsalError(f"实例 {not_ready} 尚未就绪，StatefulSet 不允许滚动升级", 409)
@@ -288,10 +562,10 @@ class RehearsalController:
                 kind="upgrade",
                 target_image=image,
                 from_image=current_image,
-                targets=list(range(self.replicas - 1, -1, -1)),
+                targets=list(range(self.desired_replicas - 1, -1, -1)),
                 pause_between=bool(pause_between),
                 started_at=_now(),
-                remaining=list(range(self.replicas - 1, -1, -1)),
+                remaining=list(range(self.desired_replicas - 1, -1, -1)),
             )
             self.rollout = rollout
             self._log(
@@ -312,7 +586,7 @@ class RehearsalController:
                 raise RehearsalError("回滚已在进行中，请先继续完成或重置演练", 409)
 
             dirty = [
-                o for o in range(self.replicas)
+                o for o in range(self.desired_replicas)
                 if o not in self.pods
                 or self.pods[o].image != self.baseline_image
                 or not self.pods[o].ready
@@ -421,6 +695,258 @@ class RehearsalController:
         if rollout_id is not None and rollout.id != rollout_id:
             raise RehearsalError("操作已过期：活动操作已变化", 409)
         return rollout
+
+    # ------------------------------------------------------------- scale down/up
+
+    def _require_idle_for_scale(self) -> None:
+        if self.rollout and self.rollout.active:
+            raise RehearsalError(
+                "有进行中的升级或回滚，完成或撤回后才能缩容/扩回", 409
+            )
+        not_ready = [o for o, p in sorted(self.pods.items()) if not p.ready]
+        if not_ready:
+            raise RehearsalError(f"实例 {not_ready} 尚未就绪，不能缩容/扩回", 409)
+
+    def _current_image(self) -> str:
+        images = {p.image for p in self.pods.values()}
+        return images.pop() if len(images) == 1 else self.stable_image
+
+    def scale_down(self, *, expected_replicas: int | None = None) -> dict:
+        with self._lock:
+            self._require_idle_for_scale()
+            if expected_replicas is not None and expected_replicas != self.desired_replicas:
+                raise RehearsalError(
+                    "缩容请求已过期：当前副本数已变化", 409
+                )
+            if self.desired_replicas <= 1:
+                raise RehearsalError("至少保留 1 个副本，不能继续缩容", 409)
+            ordinal = self.desired_replicas - 1
+            pod = self.pods.get(ordinal)
+            if pod is None:
+                raise RehearsalError(f"序号 {ordinal} 当前没有运行实例，拒绝缩容", 409)
+            purge = self._purge_for(ordinal, claim=self.store.get(ordinal).claim)
+            if purge is not None:
+                raise RehearsalError(
+                    f"序号 {ordinal} 的清退 #{purge.id} 已受理，请先重试删除旧卷",
+                    409,
+                )
+
+            self.scale_seq += 1
+            round_id = self.scale_seq
+            image = pod.image
+            self._retire(ordinal, pod, reason="缩容卸下，卷留存待扩回")
+            # Move the claim to the retained set on top of the detach performed
+            # by _retire, keeping the same claim name and data.
+            volume = self.store.archive(ordinal, pod.uid)
+            self.retained[ordinal] = RetainedClaim(
+                claim=volume.claim,
+                ordinal=ordinal,
+                round_id=round_id,
+                incarnation=volume.incarnation,
+                retired_uid=pod.uid,
+                retired_image=image,
+                retained_at=_now(),
+            )
+            self.desired_replicas = ordinal
+            self._save_cluster_state()
+            self._log(
+                f"已缩容到 {self.desired_replicas} 个副本：卸下 {pod.name}，"
+                f"留存卷 {volume.claim}（第 {round_id} 轮缩容）",
+                level="warn",
+                ordinal=ordinal,
+                uid=pod.uid,
+            )
+            self._assert_volume_ownership()
+            return self.state()
+
+    def scale_up(self, *, expected_replicas: int | None = None) -> dict:
+        with self._lock:
+            self._require_idle_for_scale()
+            if expected_replicas is not None and expected_replicas != self.desired_replicas:
+                raise RehearsalError("扩容请求已过期：当前副本数已变化", 409)
+            if self.desired_replicas >= self.replicas:
+                raise RehearsalError(
+                    f"副本数已是上限 {self.replicas}，无需扩回", 409
+                )
+            ordinal = self.desired_replicas
+            if ordinal in self.pods:
+                raise RehearsalError(f"序号 {ordinal} 已有运行实例，拒绝重复建新", 409)
+
+            retained = self.retained.pop(ordinal, None)
+            current = self.store.get(ordinal)
+            purge = self._purge_for(ordinal, claim=current.claim)
+            image = retained.retired_image if retained is not None else self._current_image()
+            recovered = False
+            purged_claim = None
+            if purge is not None:
+                # An accepted purge owns this claim; its delete may still be
+                # running or failing.  Give the pod a new claim right away and
+                # leave the old files to the purge.  Skip every claim name ever
+                # used for this ordinal so a completed purge is not reissued.
+                purged_claim = purge.claim
+                self.store.reincarnate(
+                    ordinal, incarnation=self._fresh_incarnation(ordinal)
+                )
+            elif current.retained:
+                # The retained claim is still around: boot on the original data.
+                self.store.restore(ordinal)
+                recovered = True
+            elif retained is not None and retained.claim == current.claim:
+                self.store.restore(ordinal)
+                recovered = True
+            else:
+                # A different incarnation already exists, or the ordinal was
+                # purged earlier.  Never reuse a claim name that has been
+                # purged; otherwise keep the current live claim.
+                if any(p.ordinal == ordinal for p in self.purges):
+                    self.store.reincarnate(
+                        ordinal, incarnation=self._fresh_incarnation(ordinal)
+                    )
+                # Otherwise the current live claim is the one to mount.
+            # Restore the image the ordinal ran with before the scale-down, so
+            # scaling cannot silently mix a rolled image with the baseline.
+            if not IMAGE_RE.match(image or ""):
+                image = self.stable_image
+            pod = self._make_pod(ordinal, image, "scale-up", ready=True, persist=False)
+
+            self.pods[ordinal] = pod
+            self.desired_replicas = ordinal + 1
+            self._save_cluster_state()
+            if recovered:
+                claim_name = retained.claim if retained is not None else current.claim
+                self._log(
+                    f"已扩回到 {self.desired_replicas} 个副本：{pod.name} 领到留存卷 "
+                    f"{claim_name}，沿用原数据启动",
+                    level="success",
+                    ordinal=ordinal,
+                    uid=pod.uid,
+                )
+            elif purged_claim is not None:
+                self._log(
+                    f"已扩回到 {self.desired_replicas} 个副本：{pod.name} 以新卷 "
+                    f"{self.store.get(ordinal).claim} 启动；旧卷 {purged_claim} 仍归清退，"
+                    "可继续重试删除",
+                    level="warn",
+                    ordinal=ordinal,
+                    uid=pod.uid,
+                )
+            else:
+                self._log(
+                    f"已扩回到 {self.desired_replicas} 个副本：{pod.name} 以新卷启动",
+                    level="warn",
+                    ordinal=ordinal,
+                    uid=pod.uid,
+                )
+            self._assert_volume_ownership()
+            return self.state()
+
+    def confirm_purge(
+        self,
+        ordinal: int,
+        *,
+        round_id: int | None = None,
+        claim: str | None = None,
+    ) -> dict:
+        """Accept a purge request for a retained claim.
+
+        Acceptance happens before any file deletion.  The confirmation must
+        name the scale-down round (and optionally the claim), so a page left
+        open from a previous round cannot purge the current round's claim.
+        """
+        with self._lock:
+            self._require_idle_for_scale()
+            retained = self.retained.get(ordinal)
+            if retained is None:
+                raise RehearsalError(
+                    f"序号 {ordinal} 没有留存卷可清退", 409
+                )
+            if round_id is None:
+                raise RehearsalError(
+                    "清退确认缺少缩容轮次，无法确认是本轮的卷", 400
+                )
+            if round_id != retained.round_id:
+                raise RehearsalError(
+                    f"清退确认已过期：该确认属于第 {round_id} 轮缩容，"
+                    f"当前留存卷属于第 {retained.round_id} 轮",
+                    409,
+                )
+            if claim is not None and claim != retained.claim:
+                raise RehearsalError(
+                    f"清退确认与留存卷不符：确认的是 {claim}，当前为 {retained.claim}",
+                    409,
+                )
+            existing = self._purge_for(ordinal, claim=retained.claim)
+            if existing is not None:
+                raise RehearsalError(
+                    f"清退 #{existing.id} 已受理，可重试删除该卷",
+                    409,
+                )
+
+            self.purge_seq += 1
+            purge = PurgeRequest(
+                id=self.purge_seq,
+                ordinal=ordinal,
+                claim=retained.claim,
+                round_id=retained.round_id,
+                requested_at=_now(),
+                status=PURGE_ACCEPTED,
+                updated_at=_now(),
+            )
+            self.purges.append(purge)
+            del self.retained[ordinal]
+            # Accepting the purge is durable before the delete is attempted.
+            self._save_cluster_state()
+            self._log(
+                f"清退 #{purge.id} 已受理：序号 {ordinal} 的留存卷 {purge.claim}"
+                f"（第 {purge.round_id} 轮缩容）",
+                level="warn",
+                ordinal=ordinal,
+            )
+            self._attempt_purge(purge)
+            return self.state()
+
+    def retry_purge(self, purge_id: int, *, expected_claim: str | None = None) -> dict:
+        with self._lock:
+            self._require_idle_for_scale()
+            purge = next((p for p in self.purges if p.id == purge_id), None)
+            if purge is None:
+                raise RehearsalError(f"清退 #{purge_id} 不存在", 404)
+            if expected_claim is not None and expected_claim != purge.claim:
+                raise RehearsalError(
+                    f"重试请求与清退记录不符：请求 {expected_claim}，记录 {purge.claim}",
+                    409,
+                )
+            if purge.status == PURGE_INVALIDATED:
+                raise RehearsalError(
+                    f"清退 #{purge.id} 已失效（扩回先行），无需重试", 409
+                )
+            if purge.status == PURGE_DELETED:
+                raise RehearsalError(f"清退 #{purge.id} 已完成，无需重试", 409)
+            self._attempt_purge(purge)
+            return self.state()
+
+    def _attempt_purge(self, purge: PurgeRequest) -> None:
+        purge.attempts += 1
+        purge.updated_at = _now()
+        try:
+            self.store.delete_claim(purge.claim)
+        except OSError as exc:
+            purge.status = PURGE_FAILED
+            purge.last_error = str(exc)
+            self._log(
+                f"清退 #{purge.id} 删除卷 {purge.claim} 失败：{exc}；可重试",
+                level="warn",
+                ordinal=purge.ordinal,
+            )
+        else:
+            purge.status = PURGE_DELETED
+            purge.last_error = None
+            self._log(
+                f"清退 #{purge.id} 完成：已删除留存卷 {purge.claim}",
+                level="success",
+                ordinal=purge.ordinal,
+            )
+        self._save_cluster_state()
 
     # ------------------------------------------------------------ state machine
 
@@ -556,6 +1082,23 @@ class RehearsalController:
                 issues.append(
                     f"卷 {volume['claim']} 未绑定到序号 {ordinal} 的当前实例"
                 )
+            if pod is not None and volume["retained"]:
+                issues.append(
+                    f"卷 {volume['claim']} 仍标记为留存，却已被序号 {ordinal} 挂载"
+                )
+        if len(owners) != len(self.pods):
+            issues.append("实例集合不一致")
+        if not (self.rollout and self.rollout.active) and set(self.pods) != set(
+            range(self.desired_replicas)
+        ):
+            # A missing pod is expected while a rollout has torn one down;
+            # only flag it when no rollout explains the gap.
+            issues.append(
+                f"运行实例序号 {sorted(self.pods)} 与生效副本数 {self.desired_replicas} 不符"
+            )
+        for ordinal in self.retained:
+            if ordinal < self.desired_replicas:
+                issues.append(f"留存卷序号 {ordinal} 已回到副本范围内")
         return issues
 
     def _can_report(self, ordinal: int, pod: Pod) -> bool:
@@ -574,6 +1117,7 @@ class RehearsalController:
             pods = []
             for ordinal in range(self.replicas - 1, -1, -1):
                 pod = self.pods.get(ordinal)
+                retained = self.retained.get(ordinal)
                 entry = {
                     "ordinal": ordinal,
                     "pod": pod.to_dict(self._can_report(ordinal, pod)) if pod else None,
@@ -581,13 +1125,19 @@ class RehearsalController:
                     "claim_owner_pod": (
                         self.pods[ordinal].name if ordinal in self.pods else None
                     ),
+                    "retained": retained.to_dict() if retained else None,
                 }
+                active = self._purge_for(ordinal)
+                entry["purge"] = active.to_dict() if active else None
                 pods.append(entry)
             volumes = self.store.snapshot()
             owners = [v["owner"] for v in volumes.values() if v["owner"]]
+            issues = self._assert_volume_ownership()
             return {
                 "statefulset": self.statefulset,
-                "replicas": self.replicas,
+                "replicas": self.desired_replicas,
+                "max_replicas": self.replicas,
+                "configured_replicas": self.replicas,
                 "stable_image": self.stable_image,
                 "baseline_image": self.baseline_image,
                 "images": list(self.image_choices),
@@ -596,10 +1146,15 @@ class RehearsalController:
                 "history": list(reversed(self.history[-10:])),
                 "retired": [r.to_dict() for r in reversed(self.retired[-8:])],
                 "events": list(reversed(self.events[-40:])),
-                "large_to_small": [self.replicas - 1 - i for i in range(self.replicas)],
+                "large_to_small": [
+                    self.desired_replicas - 1 - i for i in range(self.desired_replicas)
+                ],
+                "retained": [c.to_dict() for c in self.retained.values()],
+                "purges": [p.to_dict() for p in reversed(self.purges[-8:])],
+                "scale_round": self.scale_seq,
                 "invariants": {
-                    "ok": len(owners) == len(set(owners)) and not self._assert_volume_ownership(),
-                    "issues": self._assert_volume_ownership(),
+                    "ok": len(owners) == len(set(owners)) and not issues,
+                    "issues": issues,
                 },
                 "now": _now(),
             }

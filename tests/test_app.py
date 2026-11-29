@@ -95,3 +95,72 @@ def test_healthz(client):
     res = client.get("/healthz")
     assert res.status_code == 200
     assert res.get_json()["ok"] is True
+
+
+# ------------------------------------------------------- scale down / up over HTTP
+
+def test_scale_down_up_and_purge_via_http(client):
+    state = get_state(client)
+    assert state["replicas"] == 3
+    old_claim = pod(state, 2) is not None and next(
+        p for p in state["pods"] if p["ordinal"] == 2
+    )["volume"]["claim"]
+
+    res = client.post("/api/scale/down", json={"replicas": 3})
+    assert res.status_code == 200
+    state = res.get_json()["state"]
+    assert state["replicas"] == 2
+    retained = next(p for p in state["pods"] if p["ordinal"] == 2)["retained"]
+    assert retained["claim"] == old_claim
+
+    res = client.post("/api/scale/up", json={"replicas": 2})
+    assert res.status_code == 200
+    state = res.get_json()["state"]
+    assert state["replicas"] == 3
+    row2 = next(p for p in state["pods"] if p["ordinal"] == 2)
+    assert row2["pod"] is not None and row2["volume"]["retained"] is False
+    assert row2["volume"]["data"]["checksum"].startswith("sha256:sample-2")
+
+
+def test_stale_purge_round_is_409_via_http(client):
+    state = client.post("/api/scale/down").get_json()["state"]
+    first_round = state["scale_round"]
+    client.post("/api/scale/up")
+    state = client.post("/api/scale/down").get_json()["state"]
+    res = client.post("/api/retained/2/purge", json={"round": first_round, "claim": "data-payments-2"})
+    assert res.status_code == 409
+    assert res.get_json()["ok"] is False
+
+
+def test_scale_down_rejected_during_upgrade_via_http(client):
+    client.post("/api/upgrade", json={"image": BAD})
+    res = client.post("/api/scale/down")
+    assert res.status_code == 409
+
+
+def test_index_shows_replicas_and_retained_volume(client):
+    client.post("/api/scale/down")
+    html = client.get("/").get_data(as_text=True)
+    assert "副本" in html
+    assert "留存" in html
+
+
+def test_index_renders_purge_controls_after_scaling(client):
+    state = client.post("/api/scale/down").get_json()["state"]
+    html = client.get("/").get_data(as_text=True)
+    assert "留存卷与清退" in html
+    assert "data-action=\"purge\"" in html
+    assert 'id="scale-up-btn"' in html
+    assert f"第 {state['scale_round']} 轮" in html
+
+
+def test_purge_endpoint_accepts_round_and_retry_flow(client):
+    state = client.post("/api/scale/down").get_json()["state"]
+    round_id = state["scale_round"]
+    claim = state["retained"][0]["claim"]
+    res = client.post("/api/retained/2/purge", json={"round": round_id, "claim": claim})
+    assert res.status_code == 200
+    purge = res.get_json()["state"]["purges"][0]
+    assert purge["status"] == "deleted"
+    res = client.post(f"/api/purges/{purge['id']}/retry", json={"claim": claim})
+    assert res.status_code == 409  # already deleted

@@ -292,3 +292,222 @@ def test_paused_upgrade_continue_is_dead_after_rollback(ctl):
     with pytest.raises(RehearsalError):
         ctl.continue_rollout(rollout_id=rollback_id)
     assert row(state, 2)["pod"]["uid"] == row(state, 2)["volume"]["owner"]
+
+
+# ------------------------------------------------------- scale down and back up
+
+def test_scale_down_retires_top_ordinal_and_retains_its_volume(ctl):
+    before = row(ctl.state(), 2)["volume"]
+    state = ctl.scale_down()
+    assert state["replicas"] == 2
+    assert [p["ordinal"] for p in state["pods"]] == [2, 1, 0]
+    assert row(state, 2)["pod"] is None
+    assert row(state, 2)["retained"]["round"] == 1
+    assert row(state, 2)["retained"]["claim"] == before["claim"]
+    # The volume is retained (moved aside) but no longer mounted.
+    assert row(state, 2)["volume"]["retained"] is True
+    assert row(state, 2)["volume"]["owner"] is None
+    assert row(state, 1)["pod"]["ready"] and row(state, 0)["pod"]["ready"]
+    assert state["invariants"]["ok"], state["invariants"]["issues"]
+
+
+def test_scale_up_restores_the_retained_volume_and_its_data(ctl):
+    data_before = row(ctl.state(), 2)["volume"]["data"]
+    state = ctl.scale_down()
+    state = ctl.scale_up()
+    assert state["replicas"] == 3
+    recovered = row(state, 2)
+    assert recovered["pod"] is not None
+    assert recovered["volume"]["retained"] is False
+    assert recovered["volume"]["owner"] == recovered["pod"]["uid"]
+    assert recovered["volume"]["data"]["checksum"] == data_before["checksum"]
+    assert recovered["volume"]["data"]["orders"] == data_before["orders"]
+    assert state["retained"] == []
+    assert state["invariants"]["ok"], state["invariants"]["issues"]
+
+
+def test_scale_down_rejected_while_rollout_is_active(ctl):
+    ctl.start_upgrade(BAD)
+    with pytest.raises(RehearsalError):
+        ctl.scale_down()
+    assert ctl.state()["replicas"] == 3
+
+
+def test_scale_down_and_up_are_guarded_by_expected_replicas(ctl):
+    with pytest.raises(RehearsalError):
+        ctl.scale_down(expected_replicas=1)
+    with pytest.raises(RehearsalError):
+        ctl.scale_up(expected_replicas=3)
+    ctl.scale_down()
+    # A duplicate/stale click cannot scale a second time.
+    with pytest.raises(RehearsalError):
+        ctl.scale_down(expected_replicas=3)
+
+
+def test_purge_confirmation_from_previous_round_cannot_delete_current_volume(ctl):
+    state = ctl.scale_down()
+    first_round = state["scale_round"]
+    ctl.scale_up()
+    state = ctl.scale_down()
+    assert state["scale_round"] != first_round
+    current = row(state, 2)["retained"]
+    with pytest.raises(RehearsalError):
+        ctl.confirm_purge(2, round_id=first_round)
+    # Current round still has its claim and its data.
+    assert row(ctl.state(), 2)["volume"]["data"]["checksum"]
+    assert any(r["round"] == state["scale_round"] for r in ctl.state()["retained"])
+
+
+def test_purge_is_accepted_then_deleted_and_scale_up_uses_a_fresh_volume(ctl):
+    ctl.scale_down()
+    old_claim = row(ctl.state(), 2)["retained"]["claim"]
+    state = ctl.confirm_purge(2, round_id=1)
+    purge = state["purges"][0]
+    assert purge["status"] == "deleted"
+    assert state["retained"] == []
+    # The data file is gone; scaling back up cannot resurrect it.
+    assert not (tmp := __import__("pathlib").Path(ctl.store.root) / f"{old_claim}.json").exists()
+    state = ctl.scale_up()
+    assert row(state, 2)["volume"]["claim"] != old_claim
+    assert row(state, 2)["volume"]["data"].get("checksum") is None
+    assert state["invariants"]["ok"]
+
+
+def test_scale_up_before_delete_wins_if_retained_volume_is_still_present(ctl):
+    ctl.scale_down()
+    # Scale up immediately; the retained volume is restored rather than purged.
+    state = ctl.scale_up()
+    assert row(state, 2)["volume"]["data"]["checksum"].startswith("sha256:sample-2")
+    # A purge confirmation racing after the scale-up has no retained entry.
+    with pytest.raises(RehearsalError):
+        ctl.confirm_purge(2, round_id=1)
+
+
+def test_accepted_purge_that_fails_can_be_retried_after_scale_up(ctl):
+    ctl.scale_down()
+    round_id = ctl.state()["scale_round"]
+    original_claim = row(ctl.state(), 2)["retained"]["claim"]
+    real_delete = ctl.store.delete_claim
+
+    def failing(claim):
+        raise OSError("模拟删盘失败")
+
+    ctl.store.delete_claim = failing
+    state = ctl.confirm_purge(2, round_id=round_id)
+    purge = state["purges"][0]
+    assert purge["status"] == "failed"
+    assert purge["last_error"] == "模拟删盘失败"
+    assert state["retained"] == []  # accepted, not yet deleted
+
+    # Scale up while the purge is still failing: a brand-new volume is mounted.
+    state = ctl.scale_up()
+    new_claim = row(state, 2)["volume"]["claim"]
+    assert new_claim != original_claim
+    assert row(state, 2)["volume"]["data"].get("checksum") is None
+    assert state["invariants"]["ok"], state["invariants"]["issues"]
+    assert ctl.state()["purges"][0]["status"] == "failed"
+
+    # Retrying deletes the *original* claim, not the fresh one.
+    ctl.store.delete_claim = real_delete
+    state = ctl.retry_purge(purge["id"], expected_claim=original_claim)
+    retried = state["purges"][0]
+    assert retried["status"] == "deleted"
+    assert retried["attempts"] == 2
+    assert row(state, 2)["volume"]["claim"] == new_claim
+    assert row(state, 2)["pod"] is not None
+
+
+def test_retry_is_rejected_for_a_mismatched_claim(ctl):
+    ctl.scale_down()
+    real_delete = ctl.store.delete_claim
+    ctl.store.delete_claim = lambda claim: (_ for _ in ()).throw(OSError("boom"))
+    state = ctl.confirm_purge(2, round_id=1)
+    ctl.store.delete_claim = real_delete
+    with pytest.raises(RehearsalError):
+        ctl.retry_purge(state["purges"][0]["id"], expected_claim="data-payments-999")
+
+
+def test_effective_replicas_and_retained_state_survive_restart(tmp_path):
+    root = str(tmp_path / "volumes")
+    first = RehearsalController(root)
+    old_checksum = row(first.state(), 2)["volume"]["data"]["checksum"]
+    first.scale_down()
+    assert first.state()["replicas"] == 2
+
+    restarted = RehearsalController(root)
+    state = restarted.state()
+    assert state["replicas"] == 2
+    assert row(state, 2)["pod"] is None
+    assert row(state, 2)["retained"]["round"] == 1
+    # Scaling back up after the restart still restores the original data.
+    state = restarted.scale_up()
+    assert row(state, 2)["volume"]["data"]["checksum"] == old_checksum
+    assert state["invariants"]["ok"]
+
+
+def test_accepted_purge_survives_restart_and_can_be_retried(tmp_path):
+    root = str(tmp_path / "volumes")
+    first = RehearsalController(root)
+    first.scale_down()
+    real_delete = first.store.delete_claim
+    first.store.delete_claim = lambda claim: (_ for _ in ()).throw(OSError("boom"))
+    state = first.confirm_purge(2, round_id=1)
+    purge_id = state["purges"][0]["id"]
+
+    restarted = RehearsalController(root)
+    state = restarted.state()
+    assert state["replicas"] == 2
+    pending = next(p for p in state["purges"] if p["id"] == purge_id)
+    assert pending["status"] == "failed"
+    state = restarted.retry_purge(purge_id, expected_claim="data-payments-2")
+    assert state["purges"][0]["status"] == "deleted"
+    assert state["invariants"]["ok"]
+
+
+def test_restart_after_failed_purge_does_not_mint_new_claims(tmp_path):
+    root = str(tmp_path / "volumes")
+    first = RehearsalController(root)
+    first.scale_down()
+    real_delete = first.store.delete_claim
+    first.store.delete_claim = lambda claim: (_ for _ in ()).throw(OSError("boom"))
+    first.confirm_purge(2, round_id=first.state()["scale_round"])
+    state = first.scale_up()
+    claim = row(state, 2)["volume"]["claim"]
+    first.store.delete_claim = real_delete
+
+    for _ in range(3):
+        first = RehearsalController(root)
+        state = first.state()
+        assert state["replicas"] == 3
+        assert row(state, 2)["volume"]["claim"] == claim
+        assert [p["status"] for p in state["purges"]] == ["failed"]
+        assert state["invariants"]["ok"]
+
+
+def test_failed_purge_does_not_block_a_later_scale_down_round(ctl):
+    ctl.scale_down()
+    real_delete = ctl.store.delete_claim
+    ctl.store.delete_claim = lambda claim: (_ for _ in ()).throw(OSError("boom"))
+    ctl.confirm_purge(2, round_id=ctl.state()["scale_round"])
+    ctl.store.delete_claim = real_delete
+    # Scale up -> fresh claim; scale down again -> new round on the new claim.
+    ctl.scale_up()
+    state = ctl.scale_down()
+    assert state["retained"][0]["round"] == state["scale_round"]
+    state = ctl.confirm_purge(2, round_id=state["scale_round"])
+    newest = state["purges"][0]
+    assert newest["status"] == "deleted"
+    assert state["retained"] == []
+    # The older failed purge is still retryable and targets its own claim.
+    older = next(p for p in state["purges"] if p["id"] != newest["id"])
+    assert older["status"] == "failed"
+    state = ctl.retry_purge(older["id"], expected_claim=older["claim"])
+    assert all(p["status"] in {"deleted"} for p in state["purges"])
+
+
+def test_purge_requires_the_scale_down_round(ctl):
+    ctl.scale_down()
+    with pytest.raises(RehearsalError):
+        ctl.confirm_purge(2)
+    with pytest.raises(RehearsalError):
+        ctl.confirm_purge(2, round_id=99)

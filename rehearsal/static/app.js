@@ -56,16 +56,31 @@
 
   function syncButtons() {
     const r = activeRollout();
+    const s = state.current;
     const upgradeBtn = $("#upgrade-submit");
     if (upgradeBtn) upgradeBtn.disabled = !!r;
     const rollbackBtn = $("#rollback-btn");
-    if (rollbackBtn) rollbackBtn.disabled = !state.current?.baseline_image || r?.kind === "rollback";
+    if (rollbackBtn) rollbackBtn.disabled = !s?.baseline_image || r?.kind === "rollback";
+    const downBtn = $("#scale-down-btn");
+    if (downBtn) downBtn.disabled = !!r || (s?.replicas ?? 3) <= 1;
+    const upBtn = $("#scale-up-btn");
+    if (upBtn) upBtn.disabled = !!r || (s?.replicas ?? 3) >= (s?.max_replicas ?? 3);
     document.querySelectorAll('button[data-action="ready"]').forEach((b) => {
-      if (!state.current) return;
+      if (!s) return;
       const ordinal = Number(b.dataset.ordinal);
       const uid = b.dataset.uid;
-      const row = state.current.pods.find((p) => p.ordinal === ordinal);
+      const row = s.pods.find((p) => p.ordinal === ordinal);
       b.disabled = !(row?.pod?.can_report_ready && row.pod.uid === uid);
+    });
+    document.querySelectorAll('button[data-action="purge"]').forEach((b) => {
+      const ordinal = Number(b.dataset.ordinal);
+      const row = s?.pods.find((p) => p.ordinal === ordinal);
+      // A purge confirmation is only valid for the retained entry of the
+      // current scale-down round.  Stale pages simply find nothing to match.
+      b.disabled = !!r || !row?.retained || row.retained.round !== Number(b.dataset.round);
+    });
+    document.querySelectorAll('button[data-action="retry-purge"]').forEach((b) => {
+      b.disabled = !!r;
     });
   }
 
@@ -214,13 +229,72 @@
     if (inv) {
       inv.className = `pill ${state.current.invariants.ok ? "ok" : "bad"}`;
       inv.textContent = `卷独占校验 ${state.current.invariants.ok ? "通过" : "异常"}`;
+      inv.title = (state.current.invariants.issues || []).join("\n");
     }
+  }
+
+  function renderScale() {
+    const s = state.current;
+    if (!s) return;
+    const count = $("#replica-count");
+    if (count) count.textContent = String(s.replicas);
+    const note = $("#scale-note");
+    if (note) {
+      const retained = s.retained || [];
+      const pending = (s.purges || []).filter((p) => p.status === "accepted" || p.status === "failed");
+      if (retained.length) {
+        note.textContent = `留存卷：${retained.map((c) => `${c.claim}（第 ${c.round} 轮）`).join("、")}`;
+      } else if (pending.length) {
+        note.textContent = `清退待办：${pending.map((p) => `#${p.id} ${p.claim}`).join("、")}，可重试删除`;
+      } else if (s.replicas < s.max_replicas) {
+        note.textContent = `当前 ${s.replicas} 个副本；扩回会优先领回留存卷。`;
+      } else {
+        note.textContent = "当前为满副本，无进行中的重建。";
+      }
+    }
+  }
+
+  function renderPurge() {
+    const body = $("#purge-rows");
+    const s = state.current;
+    if (!body || !s) return;
+    const statusLabel = { accepted: "已受理", deleted: "已删除", failed: "删除失败", invalidated: "已失效" };
+    const statusClass = (st) => (st === "deleted" ? "ok" : st === "failed" ? "bad" : "warn");
+    const retainedRows = (s.retained || []).map((c) => `
+      <tr>
+        <td class="ordinal">${c.ordinal}</td>
+        <td><code>${esc(c.claim)}</code></td>
+        <td>第 ${c.round} 轮</td>
+        <td><span class="pill warn tiny-pill">留存</span></td>
+        <td class="tiny muted">缩容卸下 · 原镜像 ${esc(c.retired_image)}</td>
+        <td><button class="btn small danger" data-action="purge"
+              data-ordinal="${c.ordinal}" data-round="${c.round}"
+              data-claim="${esc(c.claim)}">清退此卷</button></td>
+      </tr>`).join("");
+    const purgeRows = (s.purges || []).map((purge) => `
+      <tr>
+        <td class="ordinal">${purge.ordinal}</td>
+        <td><code>${esc(purge.claim)}</code></td>
+        <td>第 ${purge.round} 轮</td>
+        <td><span class="pill ${statusClass(purge.status)} tiny-pill">${esc(statusLabel[purge.status] || purge.status)}</span></td>
+        <td class="tiny muted">清退 #${purge.id} · 尝试 ${purge.attempts} 次
+          ${purge.last_error ? `<div>${esc(purge.last_error)}</div>` : ""}</td>
+        <td>${purge.status === "accepted" || purge.status === "failed"
+          ? `<button class="btn small" data-action="retry-purge"
+               data-purge="${purge.id}" data-claim="${esc(purge.claim)}">重试删除</button>`
+          : `<span class="muted tiny">—</span>`}</td>
+      </tr>`).join("");
+    body.innerHTML = retainedRows + purgeRows
+      || `<tr><td colspan="6" class="muted small">暂无留存卷或清退记录</td></tr>`;
+    syncButtons();
   }
 
   function render(next) {
     state.current = next;
     renderRollout();
     renderPods();
+    renderPurge();
+    renderScale();
     renderLists();
     syncButtons();
   }
@@ -241,6 +315,37 @@
     } else if (role === "pause") {
       const r = activeRollout();
       action("pause", { enabled: btn.dataset.enabled === "1", rollout_id: r ? r.id : null });
+    } else if (role === "scale-down") {
+      const s = state.current;
+      action("scale/down", { replicas: s ? s.replicas : null }).then((next) => {
+        if (next) notify("ok", `已缩容到 ${next.replicas} 个副本，卷已留存`);
+      });
+    } else if (role === "scale-up") {
+      const s = state.current;
+      action("scale/up", { replicas: s ? s.replicas : null }).then((next) => {
+        if (next) notify("ok", `已扩回到 ${next.replicas} 个副本`);
+      });
+    } else if (role === "purge") {
+      const ordinal = Number(btn.dataset.ordinal);
+      const round = Number(btn.dataset.round);
+      const claim = btn.dataset.claim;
+      if (!window.confirm(`确认清退序号 ${ordinal} 的留存卷 ${claim}（第 ${round} 轮缩容）？\n留存数据将被删除，不可恢复。`)) return;
+      action(`retained/${ordinal}/purge`, { round, claim }).then((next) => {
+        if (!next) return;
+        const purge = (next.purges || []).find((p) => p.ordinal === ordinal);
+        if (purge && purge.status === "deleted") notify("ok", `清退 #${purge.id} 完成`);
+        else if (purge && purge.status === "failed") notify("err", `清退已受理，但删盘失败：${purge.last_error}`);
+        else notify("ok", "清退已受理");
+      });
+    } else if (role === "retry-purge") {
+      const purgeId = Number(btn.dataset.purge);
+      const claim = btn.dataset.claim;
+      action(`purges/${purgeId}/retry`, { claim }).then((next) => {
+        if (!next) return;
+        const purge = (next.purges || []).find((p) => p.id === purgeId);
+        if (purge && purge.status === "deleted") notify("ok", `清退 #${purgeId} 已删除`);
+        else if (purge) notify("err", `重试失败：${purge.last_error || "未知错误"}`);
+      });
     } else if (role === "ready") {
       const ordinal = Number(btn.dataset.ordinal);
       const uid = btn.dataset.uid;
